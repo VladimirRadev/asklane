@@ -1,1 +1,114 @@
-<!doctype html><title>Asklane</title>
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Asklane: pay only if your question is answered</title>
+<meta name="description" content="Paid questions for live AMAs on Fiber Network. Fans attach CKB to a question; the host gets it only by answering.">
+<link rel="icon" href="favicon.svg">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <a class="brand" href="./">Asklane</a>
+    <nav class="links"><a href="#how">How it works</a><a href="#real">Real vs demo</a><a href="https://github.com/VladimirRadev/asklane">GitHub</a></nav>
+  </header>
+
+  <section class="section" style="padding-top:28px">
+    <div class="grid g2" style="align-items:start;gap:36px">
+      <div>
+        <div class="kicker">Built on Fiber Network · CKB testnet</div>
+        <h1>Ask the speaker. Pay only if they answer.</h1>
+        <p class="lead">At a live AMA, fans attach CKB to their question. The payment waits inside a Fiber channel. If the host answers, the host gets it in under a second. If not, it goes back to the fan when the AMA ends. No refund form, no fee.</p>
+        <div class="proofbar" id="proofbar"><span>Checking the Fiber nodes…</span></div>
+      </div>
+      <form class="card" id="start" autocomplete="off">
+        <h2>Start a test AMA</h2>
+        <p class="hint" style="margin-top:-6px">You get a host page and a link for your fans. Takes 2 minutes, test CKB only.</p>
+        <div class="field"><label for="title">What is the AMA about?</label><input id="title" maxlength="80" required value="Ask me anything about Fiber Network"></div>
+        <div class="field"><label for="hostName">Your name</label><input id="hostName" maxlength="40" required placeholder="e.g. Ana from Nervos"></div>
+        <div class="field"><label>Length</label>
+          <div class="chips" id="len"><button type="button" class="chip" data-min="30" aria-pressed="true">30 min</button><button type="button" class="chip" data-min="60" aria-pressed="false">1 hour</button><button type="button" class="chip" data-min="120" aria-pressed="false">2 hours</button></div>
+          <p class="hint">When the time is up, every unanswered question is released back to its fan.</p>
+        </div>
+        <button class="btn" style="width:100%" id="go">Start AMA</button>
+      </form>
+    </div>
+  </section>
+
+  <section class="section" id="how">
+    <div class="kicker">How it works</div>
+    <h2>A question is a payment on hold</h2>
+    <div class="grid g3 steps" style="margin-top:18px">
+      <div class="card"><h3>The fan asks and picks an amount</h3><p class="hint">Asklane asks the host's Fiber node for a hold invoice. The fan's wallet pays it over a Fiber channel.</p></div>
+      <div class="card"><h3>The payment is held, not spent</h3><p class="hint">The host's node accepts the payment but does not claim it yet. The host sees the questions sorted by how much CKB each one holds.</p></div>
+      <div class="card"><h3>Answered: paid. Not answered: released.</h3><p class="hint">Answer: the host reveals the secret and the payment completes. Skip, or the AMA ends: the invoice is cancelled and the fan's CKB stays in the fan's channel.</p></div>
+    </div>
+    <div class="grid g3" style="margin-top:16px">
+      <div class="card"><h3>Refunds cost nothing</h3><p class="hint">Releasing a question is not a second payment. The fan's CKB never leaves the fan's side of the channel, so there is no fee and no on-chain transaction.</p></div>
+      <div class="card"><h3>The rule is enforced by the channel</h3><p class="hint">Only the node that knows the secret (the preimage) can claim a held payment. Each fan can check the revealed secret against the payment hash in the browser.</p></div>
+      <div class="card"><h3>Fast enough for a live show</h3><p class="hint" id="speed">On CKB testnet a payment is held about 0.3 s after the fan presses Ask. The host has it about 0.3 s after pressing Answered.</p></div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="kicker">Who it is for</div>
+    <div class="grid g3">
+      <div class="card"><h3>Project AMAs</h3><p class="hint">Telegram, X Spaces and Discord AMAs get far more questions than the team can answer. A held amount shows which questions holders care about, and spam costs money only if it gets answered.</p></div>
+      <div class="card"><h3>Creators and experts</h3><p class="hint">Live Q&amp;A where each answer earns. Fans see the price of the queue and can pay more to go first.</p></div>
+      <div class="card"><h3>Developer office hours</h3><p class="hint">Priority questions without a subscription. A question that is not reached costs nothing.</p></div>
+    </div>
+  </section>
+
+  <section class="section" id="real">
+    <div class="kicker">Real vs demo</div>
+    <div class="grid g2">
+      <div class="card"><h3>Real on CKB testnet</h3><p class="hint">Two Fiber nodes (fnn v0.10.1) with a 2,000 CKB channel opened on chain. Every question is a real hold invoice and a real Fiber payment. Answer and skip call settle_invoice and cancel_invoice on the node. The proof under each question is read live from both nodes.</p></div>
+      <div class="card"><h3>Demo shortcuts</h3><p class="hint">Fan wallets are custodial: one demo node pays for every fan, and each visitor gets 100 test CKB of credit in Asklane's ledger. Asklane also runs the host node. In production the fan pays from their own Fiber wallet and the host connects their own node.</p></div>
+    </div>
+  </section>
+
+  <footer><div class="row between"><span>Asklane · Fiber Network product hackathon, December 2026</span><span>Testnet only. Test CKB has no value.</span></div></footer>
+</div>
+
+<script type="module">
+import { $, api, el, toast, ckb } from './common.js'
+
+let minutes = 30
+for (const c of document.querySelectorAll('#len .chip')) c.onclick = () => {
+  minutes = Number(c.dataset.min)
+  for (const x of document.querySelectorAll('#len .chip')) x.setAttribute('aria-pressed', String(x === c))
+}
+
+$('#start').onsubmit = async (e) => {
+  e.preventDefault()
+  $('#go').disabled = true
+  try {
+    const s = await api('/sessions', { title: $('#title').value, hostName: $('#hostName').value, minutes })
+    localStorage.setItem('asklane.host.' + s.id, s.hostKey)
+    location.href = `host.html?s=${s.id}#k=${s.hostKey}`
+  } catch (err) { toast(err.message, true); $('#go').disabled = false }
+}
+
+async function proof() {
+  const bar = $('#proofbar')
+  try {
+    const [h, s] = await Promise.all([api('/health'), api('/stats')])
+    const c = h.nodes.channel
+    bar.replaceChildren(el('span', {}, el('span', { class: 'dot' }), 'Live on CKB testnet'))
+    const add = (label, value) => bar.append(el('span', {}, label + ' ', el('b', {}, value)))
+    add('Fiber nodes', `fnn ${h.nodes.host.version} ×2`)
+    if (c) add('Channel', `${ckb(c.payerSide + c.hostSide + c.inFlight)}`)
+    add('Questions', `${s.questions} (${s.answered} answered, ${s.released} released)`)
+    if (s.medianHoldMs != null) add('Median time to hold', `${(s.medianHoldMs / 1000).toFixed(2)} s`)
+    if (s.medianHoldMs != null && s.medianConfirmMs != null)
+      $('#speed').textContent = `Measured on CKB testnet over ${s.questions} questions: a payment is held ${(s.medianHoldMs / 1000).toFixed(2)} s (median) after the fan presses Ask. The fan's node confirms the outcome ${(s.medianConfirmMs / 1000).toFixed(2)} s after the host decides.`
+  } catch {
+    bar.innerHTML = '<span><span class="dot off"></span>The demo Fiber nodes are offline right now. The video in the README shows the full flow.</span>'
+  }
+}
+proof()
+</script>
+</body>
+</html>

@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ask · Asklane</title>
+<link rel="icon" href="favicon.svg">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <a class="brand" href="./">Asklane</a>
+    <span class="row" style="gap:8px"><span class="hint">Demo wallet</span><span class="amount" id="balance" style="font-size:18px">…</span></span>
+  </header>
+
+  <div style="margin:8px 0 18px">
+    <h1 id="title" style="font-size:clamp(26px,4vw,38px);margin-bottom:6px">Loading…</h1>
+    <div class="row hint"><span id="status"></span><span id="clock"></span><span id="hostName"></span></div>
+  </div>
+
+  <div class="grid g2" style="align-items:start">
+    <div>
+      <form class="card" id="askForm" autocomplete="off">
+        <h2>Ask a question</h2>
+        <div class="field" id="nameField"><label for="name">Your name (the host sees it)</label><input id="name" maxlength="24" placeholder="e.g. Bo"></div>
+        <div class="field" id="asWho"></div>
+        <div class="field">
+          <label for="text">Your question</label>
+          <textarea id="text" maxlength="280" required placeholder="What would you like the host to answer?"></textarea>
+          <div class="hint" style="text-align:right"><span id="count">0</span>/280</div>
+        </div>
+        <div class="field">
+          <label>Hold this much CKB on it</label>
+          <div class="chips" id="amounts"></div>
+          <p class="hint" id="tip"></p>
+        </div>
+        <div class="note green" style="margin-bottom:14px">You pay only if the host answers. If not, the CKB is released back to you when the AMA ends, with no fee.</div>
+        <button class="btn" style="width:100%" id="askBtn">Ask</button>
+      </form>
+
+      <h2 style="margin-top:28px">Your questions</h2>
+      <div id="mine"><div class="empty">Your questions and their payment status appear here.</div></div>
+    </div>
+
+    <div class="grid" style="gap:16px">
+      <div class="card">
+        <h3>Live queue</h3>
+        <p class="hint" style="margin:0 0 12px">The host sees questions with the most CKB held first.</p>
+        <div id="queue"></div>
+      </div>
+      <div class="card">
+        <h3>About this demo wallet</h3>
+        <p class="hint" style="margin:0">This is a custodial demo on CKB testnet. Asklane's demo Fiber node pays for you, and you start with 100 test CKB of credit. Each question is still a real Fiber hold-invoice payment. With a real wallet, the payment would come from your own Fiber channel.</p>
+      </div>
+      <div class="card" id="nodes"><span class="hint">Reading the Fiber nodes…</span></div>
+    </div>
+  </div>
+</div>
+
+<script type="module">
+import { $, api, el, toast, pill, ckb, secs, ago, left, proofBox, nodePanel } from './common.js'
+
+const sid = new URLSearchParams(location.search).get('s')
+const AMOUNTS = [1, 5, 10, 25, 50]
+let asking = false, amount = 5, fan = JSON.parse(localStorage.getItem('asklane.fan') || 'null'), me = null, view = null, lastJson = ''
+const openProofs = new Set()
+
+for (const a of AMOUNTS) $('#amounts').append(el('button', { type: 'button', class: 'chip', 'data-a': a, 'aria-pressed': String(a === amount), onclick: () => pick(a) }, `${a} CKB`))
+function pick(a) {
+  amount = a
+  for (const c of document.querySelectorAll('#amounts .chip')) c.setAttribute('aria-pressed', String(Number(c.dataset.a) === a))
+  $('#askBtn').textContent = `Ask and hold ${ckb(a)}`
+}
+pick(amount)
+$('#text').oninput = () => { $('#count').textContent = $('#text').value.length }
+
+async function ensureFan() {
+  if (fan) return fan
+  fan = await api('/fans', { name: $('#name').value })
+  localStorage.setItem('asklane.fan', JSON.stringify({ id: fan.id, name: fan.name }))
+  return fan
+}
+
+$('#askForm').onsubmit = async (e) => {
+  e.preventDefault()
+  asking = true
+  $('#askBtn').disabled = true
+  $('#askBtn').textContent = 'Paying over Fiber…'
+  try {
+    const f = await ensureFan()
+    const q = await api(`/sessions/${sid}/questions`, { fanId: f.id, text: $('#text').value, amount })
+    if (q.status === 'held') { toast(`${ckb(amount)} held in ${secs(q.holdMs)}. You pay only if it is answered.`); $('#text').value = ''; $('#count').textContent = 0 }
+    else toast(`Payment did not go through: ${q.error}. Nothing was charged.`, true)
+  } catch (err) { toast(err.message, true) }
+  asking = false
+  $('#askBtn').disabled = false
+  pick(amount)
+  await load()
+}
+
+function timeline(q) {
+  const parts = [el('span', {}, 'Asked ', ago(q.askedAt))]
+  const step = (t) => parts.push(el('span', { class: 'sep' }, '→'), el('span', {}, t))
+  if (q.holdMs) step(el('b', {}, `held in the channel after ${secs(q.holdMs)}`))
+  if (q.status === 'answered') step(el('b', { style: 'color:var(--green)' }, `answered: ${ckb(q.amount)} paid to the host`))
+  if (q.status === 'released') step(el('b', {}, `not answered: ${ckb(q.amount)} back in your wallet`))
+  if (q.status === 'failed') step(el('b', {}, `payment failed (${q.error}), nothing charged`))
+  return el('div', { class: 'timeline' }, parts)
+}
+
+function renderMine() {
+  const mine = (me?.questions ?? []).filter((q) => q.sessionId === sid)
+  $('#mine').replaceChildren(...(mine.length ? mine.map((q) => el('div', { class: 'q' + (['held', 'paying'].includes(q.status) ? '' : ' done') },
+    el('div', {}, el('div', { class: 'amount' }, q.amount, ' ', el('small', {}, 'CKB')), pill(q.status)),
+    el('div', {}, el('div', { class: 'text' }, q.text), timeline(q), proofBox(q, openProofs)))) : [el('div', { class: 'empty' }, 'Your questions and their payment status appear here.')]))
+}
+
+function renderQueue() {
+  const open = view.questions.filter((q) => q.status === 'held')
+  const done = view.questions.filter((q) => ['answered', 'released'].includes(q.status))
+  const row = (q) => el('div', { class: 'row between', style: 'padding:8px 0;border-top:1px solid var(--line);flex-wrap:nowrap;align-items:flex-start' },
+    el('div', { style: 'min-width:0' }, el('div', { style: 'overflow-wrap:anywhere' }, q.text), el('div', { class: 'hint' }, q.fanName)),
+    el('div', { style: 'text-align:right' }, el('div', { class: 'amount', style: 'font-size:16px' }, ckb(q.amount)), pill(q.status)))
+  $('#queue').replaceChildren(...(open.length || done.length ? [...open, ...done.slice(0, 8)].map(row) : [el('div', { class: 'empty' }, 'No questions yet. Be the first.')]))
+  const top = open[0]?.amount
+  $('#tip').textContent = top ? `The top question holds ${ckb(top)}. Hold more to be answered first.` : 'The queue is empty, so any amount puts you first.'
+}
+
+async function load() {
+  try {
+    view = await api(`/sessions/${sid}`)
+    if (fan) me = await api(`/fans/${fan.id}`).catch(() => { localStorage.removeItem('asklane.fan'); fan = null; return null })
+  } catch (e) { $('#title').textContent = e.message; return }
+  const json = JSON.stringify([view, me])
+  if (json === lastJson) return
+  lastJson = json
+  document.title = `${view.title} · Asklane`
+  $('#title').textContent = view.title
+  $('#hostName').textContent = `Host: ${view.hostName}`
+  $('#status').replaceChildren(pill(view.status, view.status === 'live' ? 'Live' : 'Ended'))
+  $('#balance').textContent = me ? ckb(me.balance) : ckb(100)
+  $('#nameField').classList.toggle('hide', !!fan)
+  $('#asWho').replaceChildren(fan ? el('span', { class: 'hint' }, 'Asking as ', el('b', {}, fan.name)) : '')
+  for (const x of $('#askForm').querySelectorAll('textarea,button,input')) x.disabled = view.status !== 'live' || (asking && x.id === 'askBtn')
+  if (view.status !== 'live') $('#askBtn').textContent = 'This AMA has ended'
+  renderQueue(); renderMine()
+}
+
+setInterval(() => { if (view) $('#clock').textContent = view.status === 'live' ? `ends in ${left(view.endsAt)}` : '' }, 1000)
+await load()
+setInterval(load, 1500)
+nodePanel($('#nodes')); setInterval(() => nodePanel($('#nodes')), 5000)
+</script>
+</body>
+</html>

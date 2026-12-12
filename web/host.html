@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Host · Asklane</title>
+<link rel="icon" href="favicon.svg">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <a class="brand" href="./">Asklane</a>
+    <span class="pill s-paying">Host view</span>
+  </header>
+
+  <div class="row between" style="align-items:flex-start;margin:8px 0 18px">
+    <div>
+      <h1 id="title" style="font-size:clamp(26px,4vw,38px);margin-bottom:6px">Loading…</h1>
+      <div class="row hint"><span id="status"></span><span id="clock"></span><span id="hostName"></span></div>
+    </div>
+    <button class="btn danger" id="end">End AMA and release the rest</button>
+  </div>
+
+  <div class="note hide" id="viewonly" style="margin-bottom:16px">View only. Open your private host link to answer questions.</div>
+
+  <div class="grid g2" style="align-items:start">
+    <div>
+      <div class="grid g3" style="grid-template-columns:repeat(3,1fr);margin-bottom:16px">
+        <div class="card"><div class="stat-label">Held now</div><div class="stat" id="tHeld">0</div><div class="hint">CKB waiting for answers</div></div>
+        <div class="card"><div class="stat-label">Collected</div><div class="stat" id="tCollected" style="color:var(--green)">0</div><div class="hint">CKB from answers</div></div>
+        <div class="card"><div class="stat-label">Released</div><div class="stat" id="tRefunded">0</div><div class="hint">CKB back to fans</div></div>
+      </div>
+      <h2>Question queue <span class="hint" style="font-size:15px;font-weight:500">highest amount first</span></h2>
+      <div id="queue"></div>
+      <h2 style="margin-top:30px">Done</h2>
+      <div id="done"></div>
+    </div>
+    <div class="grid" style="gap:16px">
+      <div class="card">
+        <h3>Fans join with this link</h3>
+        <p class="hint" style="margin:0 0 10px">Post it in your Telegram group, X Space or Discord.</p>
+        <div class="row"><input id="fanLink" readonly style="flex:1;min-width:0"><button class="btn sm" id="copy">Copy</button></div>
+        <a class="btn ghost sm" id="openFan" target="_blank" rel="noopener" style="margin-top:10px">Open the fan page in a new tab</a>
+      </div>
+      <div class="card">
+        <h3>What your buttons do</h3>
+        <p class="hint" style="margin:0"><b>Answered</b> reveals the payment secret to your Fiber node, and the held CKB becomes yours. <b>Skip</b> cancels the invoice, and the CKB stays with the fan. When the timer ends, every question still held is released.</p>
+      </div>
+      <div class="card" id="nodes"><span class="hint">Reading the Fiber nodes…</span></div>
+      <p class="hint">Keep this page's link private: it controls the payouts. Testnet only.</p>
+    </div>
+  </div>
+</div>
+
+<script type="module">
+import { $, api, el, toast, pill, ckb, secs, ago, left, proofBox, nodePanel } from './common.js'
+
+const sid = new URLSearchParams(location.search).get('s')
+const hashKey = new URLSearchParams(location.hash.slice(1)).get('k')
+if (hashKey) localStorage.setItem('asklane.host.' + sid, hashKey)
+const key = hashKey || localStorage.getItem('asklane.host.' + sid)
+const fanUrl = new URL(`ask.html?s=${sid}`, location.href).href
+$('#fanLink').value = fanUrl
+$('#openFan').href = fanUrl
+$('#copy').onclick = async () => { await navigator.clipboard.writeText(fanUrl).catch(() => {}); toast('Fan link copied') }
+
+if (key) api(`/sessions/${sid}/host-check`, {}, { 'x-host-key': key }).catch(() => showViewOnly())
+else showViewOnly()
+function showViewOnly() { $('#viewonly').classList.remove('hide'); $('#end').classList.add('hide'); window.viewOnly = true }
+
+const busy = new Set(), openProofs = new Set()
+let view, lastJson = ''
+
+async function act(q, action) {
+  busy.add(q.id); render(true)
+  try {
+    const r = await api(`/questions/${q.id}/${action}`, {}, { 'x-host-key': key })
+    toast(action === 'answer' ? `Collected ${ckb(q.amount)}. Fan's node confirmed in ${secs(r.confirmMs)}.` : `Released ${ckb(q.amount)} back to ${q.fanName}`)
+  } catch (e) { toast(e.message, true) }
+  busy.delete(q.id); await load()
+}
+
+function card(q) {
+  const done = !['held', 'paying'].includes(q.status)
+  const meta = [q.fanName, ago(q.askedAt)]
+  if (q.holdMs) meta.push(`held ${secs(q.holdMs)} after asking`)
+  if (q.status === 'answered' && q.confirmMs) meta.push(`fan's node confirmed payment in ${secs(q.confirmMs)}`)
+  if (q.status === 'released' && q.confirmMs) meta.push(`released in ${secs(q.confirmMs)}`)
+  return el('div', { class: 'q' + (done ? ' done' : '') },
+    el('div', {}, el('div', { class: 'amount' }, q.amount, ' ', el('small', {}, 'CKB')), pill(q.status)),
+    el('div', {},
+      el('div', { class: 'text' }, q.text),
+      el('div', { class: 'meta' }, meta.join(' · ')),
+      q.status === 'held' && !window.viewOnly && el('div', { class: 'actions' },
+        el('button', { class: 'btn green sm', disabled: busy.has(q.id), onclick: () => act(q, 'answer') }, busy.has(q.id) ? 'Working…' : `Answered · collect ${ckb(q.amount)}`),
+        el('button', { class: 'btn ghost sm', disabled: busy.has(q.id), onclick: () => act(q, 'skip') }, 'Skip · release to fan')),
+      done && proofBox(q, openProofs)))
+}
+
+function render(force = false) {
+  const json = JSON.stringify(view) + [...busy]
+  if (!force && json === lastJson) return
+  lastJson = json
+  document.title = `${view.title} · Host · Asklane`
+  $('#title').textContent = view.title
+  $('#hostName').textContent = `Host: ${view.hostName}`
+  $('#status').replaceChildren(pill(view.status, view.status === 'live' ? 'Live' : 'Ended'))
+  $('#tHeld').textContent = view.totals.held
+  $('#tCollected').textContent = view.totals.collected
+  $('#tRefunded').textContent = view.totals.refunded
+  const open = view.questions.filter((q) => ['held', 'paying'].includes(q.status))
+  const done = view.questions.filter((q) => !['held', 'paying'].includes(q.status)).sort((a, b) => (b.resolvedAt ?? 0) - (a.resolvedAt ?? 0))
+  $('#queue').replaceChildren(...(open.length ? open.map(card) : [el('div', { class: 'empty' }, view.status !== 'live' ? 'The AMA has ended.' : view.questions.length ? 'No questions waiting. New ones appear here.' : 'No questions yet. Share the fan link.')]))
+  $('#done').replaceChildren(...(done.length ? done.map(card) : [el('div', { class: 'empty' }, 'Answered and released questions appear here.')]))
+  if (view.status !== 'live') $('#end').classList.add('hide')
+}
+
+async function load() {
+  try { view = await api(`/sessions/${sid}`); render() } catch (e) { $('#title').textContent = e.message }
+}
+
+$('#end').onclick = async () => {
+  if (!confirm('End the AMA? Every question that is still held goes back to its fan.')) return
+  $('#end').disabled = true
+  try { view = await api(`/sessions/${sid}/end`, {}, { 'x-host-key': key }); render(true); toast('AMA ended. Unanswered questions were released.') }
+  catch (e) { toast(e.message, true); $('#end').disabled = false }
+}
+
+setInterval(() => { if (view) $('#clock').textContent = view.status === 'live' ? `ends in ${left(view.endsAt)}` : '' }, 1000)
+await load()
+setInterval(load, 1500)
+nodePanel($('#nodes')); setInterval(() => nodePanel($('#nodes')), 5000)
+</script>
+</body>
+</html>
