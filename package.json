@@ -1,0 +1,13 @@
+{
+  "name": "asklane",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Paid questions for live AMAs on Fiber Network: pay only if your question is answered.",
+  "scripts": {
+    "start": "node server/main.ts",
+    "test": "node --test test/*.test.ts"
+  },
+  "engines": { "node": ">=23.6" },
+  "license": "MIT"
+}
