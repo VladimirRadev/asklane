@@ -6,7 +6,7 @@ The host answers: the payment settles and the host has the CKB in about 0.3 s.
 The host skips it, or the AMA ends: the invoice is cancelled and the fan's CKB never leaves the fan's channel. No refund transaction, no fee.
 
 - **Live demo:** https://asklane.vladimirradev.workers.dev
-- **Video (2:45):** VIDEO_LINK
+- **Video (2:31):** https://youtu.be/CV-qdD_t0WI (the full loop on testnet: 3 fans, 2 answered, 1 released; also in [docs/asklane-demo.mp4](docs/asklane-demo.mp4))
 - **Hackathon:** Show Me the Use Case: Fiber Network Product Hackathon (Nervos Community Catalyst, December 2026)
 
 ## Judges' 2-minute test
