@@ -2,7 +2,8 @@
 # Keeps the public Asklane demo alive on the node PC. Every 30 s it checks, and restarts what is down:
 #   two fnn v0.10.1 nodes (host, fans) and their peer link, the backend (port 8790), a Cloudflare quick
 #   tunnel to the backend, the Worker's ORIGIN (redeployed when the tunnel address changes), and the
-#   public health URL (4 failures in a row -> new tunnel).
+#   public health URL (4 failures in a row, tunnel older than 10 min -> new tunnel;
+#   a 429 from Cloudflare backs off 5/10/20/30 min).
 # Start detached:  setsid nohup scripts/keep-alive.sh >/dev/null 2>&1 &     (crontab: @reboot, see README)
 # Redeploy the Worker now (after editing web/):  scripts/keep-alive.sh deploy
 set -u
@@ -27,10 +28,6 @@ deploy_worker() { # $1 = tunnel url
 }
 if [ "${1:-}" = deploy ]; then deploy_worker "$(tunnel_url)"; exit; fi
 
-pidf=$STATE/keep-alive.pid
-if [ -f "$pidf" ] && grep -q keep-alive "/proc/$(cat "$pidf")/cmdline" 2>/dev/null; then echo "keep-alive already running as PID $(cat "$pidf")"; exit 0; fi
-echo $$ > "$pidf"
-
 start_node() { # name rpc-port
   rpc "$2" node_info | grep -q '"result"' && return
   pgrep -f "fnn -c $FIBER_HOME/$1/config.yml" >/dev/null && return # starting up
@@ -46,11 +43,21 @@ start_server() {
   (cd "$REPO" && PROXY_KEY="$(cat "$SECRETS/proxy-key")" DATA_FILE="$STATE/state.json" setsid nohup node server/main.ts >> "$STATE/server.log" 2>&1 < /dev/null & echo $! > "$STATE/server.pid")
 }
 
+tunnel_started=0 tunnel_backoff=0 tunnel_retry_at=0
 start_tunnel() {
   [ -f "$STATE/tunnel.pid" ] && kill -0 "$(cat "$STATE/tunnel.pid")" 2>/dev/null && return
+  [ "$(date +%s)" -lt "$tunnel_retry_at" ] && return # backing off after a 429
   : > "$STATE/tunnel.log"
   (setsid nohup cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8790 >> "$STATE/tunnel.log" 2>&1 < /dev/null & echo $! > "$STATE/tunnel.pid")
-  for _ in $(seq 30); do [ -n "$(tunnel_url)" ] && break; sleep 1; done
+  local refused='status 429|Tunnelstore request failed'
+  for _ in $(seq 30); do [ -n "$(tunnel_url)" ] && break; grep -qE "$refused" "$STATE/tunnel.log" && break; sleep 1; done
+  if grep -qE "$refused" "$STATE/tunnel.log"; then # Cloudflare's quick-tunnel rate limit: wait 5, 10, 20, then 30 min
+    kill "$(cat "$STATE/tunnel.pid")" 2>/dev/null; rm -f "$STATE/tunnel.pid"
+    tunnel_backoff=$((tunnel_backoff ? tunnel_backoff * 2 : 300)); [ $tunnel_backoff -gt 1800 ] && tunnel_backoff=1800
+    tunnel_retry_at=$(($(date +%s) + tunnel_backoff))
+    log "cloudflared refused a quick tunnel (429), next attempt in $((tunnel_backoff / 60)) min"; return
+  fi
+  tunnel_started=$(date +%s)
   log "tunnel started: $(tunnel_url)"
 }
 
@@ -64,10 +71,16 @@ sync_worker() {
 
 fails=0
 check_public() {
-  if curl -s --max-time 15 "$PUBLIC_URL/api/health" | grep -q '"ok":true'; then fails=0; return; fi
+  if curl -s --max-time 15 "$PUBLIC_URL/api/health" | grep -q '"ok":true'; then fails=0 tunnel_backoff=0; return; fi
   fails=$((fails + 1)); log "public health check failed ($fails in a row)"
-  if [ $fails -ge 4 ]; then log "replacing the tunnel"; kill "$(cat "$STATE/tunnel.pid")" 2>/dev/null; rm -f "$STATE/tunnel.pid"; fails=0; fi
+  # a new quick tunnel's hostname can stay NXDOMAIN for minutes: give it 10 min before replacing it
+  if [ $fails -ge 4 ] && [ -f "$STATE/tunnel.pid" ] && [ $(($(date +%s) - tunnel_started)) -ge 600 ]; then log "replacing the tunnel"; kill "$(cat "$STATE/tunnel.pid")" 2>/dev/null; rm -f "$STATE/tunnel.pid"; fails=0; fi
 }
+
+[ "${BASH_SOURCE[0]}" = "$0" ] || return 0 # sourced by test/keep-alive.test.ts: functions only
+pidf=$STATE/keep-alive.pid
+if [ -f "$pidf" ] && grep -q keep-alive "/proc/$(cat "$pidf")/cmdline" 2>/dev/null; then echo "keep-alive already running as PID $(cat "$pidf")"; exit 0; fi
+echo $$ > "$pidf"
 
 log "keep-alive started (PID $$)"
 while true; do
