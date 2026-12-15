@@ -2,7 +2,7 @@
 # Keeps the public Asklane demo alive on the node PC. Every 30 s it checks, and restarts what is down:
 #   two fnn v0.10.1 nodes (host, fans) and their peer link, the backend (port 8790), a Cloudflare quick
 #   tunnel to the backend, the Worker's ORIGIN (redeployed when the tunnel address changes), and the
-#   public health URL (4 failures in a row, tunnel older than 10 min -> new tunnel;
+#   public health URL (4 failures in a row, tunnel older than 20 min -> new tunnel;
 #   a 429 from Cloudflare backs off 5/10/20/30 min).
 # Start detached:  setsid nohup scripts/keep-alive.sh >/dev/null 2>&1 &     (crontab: @reboot, see README)
 # Redeploy the Worker now (after editing web/):  scripts/keep-alive.sh deploy
@@ -43,7 +43,8 @@ start_server() {
   (cd "$REPO" && PROXY_KEY="$(cat "$SECRETS/proxy-key")" DATA_FILE="$STATE/state.json" setsid nohup node server/main.ts >> "$STATE/server.log" 2>&1 < /dev/null & echo $! > "$STATE/server.pid")
 }
 
-tunnel_started=0 tunnel_backoff=0 tunnel_retry_at=0
+# a restarted keep-alive keeps the grace of a tunnel that is already running
+tunnel_started=$(stat -c %Y "$STATE/tunnel.pid" 2>/dev/null || echo 0) tunnel_backoff=0 tunnel_retry_at=0
 start_tunnel() {
   [ -f "$STATE/tunnel.pid" ] && kill -0 "$(cat "$STATE/tunnel.pid")" 2>/dev/null && return
   [ "$(date +%s)" -lt "$tunnel_retry_at" ] && return # backing off after a 429
@@ -73,8 +74,8 @@ fails=0
 check_public() {
   if curl -s --max-time 15 "$PUBLIC_URL/api/health" | grep -q '"ok":true'; then fails=0 tunnel_backoff=0; return; fi
   fails=$((fails + 1)); log "public health check failed ($fails in a row)"
-  # a new quick tunnel's hostname can stay NXDOMAIN for minutes: give it 10 min before replacing it
-  if [ $fails -ge 4 ] && [ -f "$STATE/tunnel.pid" ] && [ $(($(date +%s) - tunnel_started)) -ge 600 ]; then log "replacing the tunnel"; kill "$(cat "$STATE/tunnel.pid")" 2>/dev/null; rm -f "$STATE/tunnel.pid"; fails=0; fi
+  # a new quick tunnel's hostname can stay NXDOMAIN for ~10 min (seen 15 Dec 2026): give it 20 min before replacing it
+  if [ $fails -ge 4 ] && [ -f "$STATE/tunnel.pid" ] && [ $(($(date +%s) - tunnel_started)) -ge 1200 ]; then log "replacing the tunnel"; kill "$(cat "$STATE/tunnel.pid")" 2>/dev/null; rm -f "$STATE/tunnel.pid"; fails=0; fi
 }
 
 [ "${BASH_SOURCE[0]}" = "$0" ] || return 0 # sourced by test/keep-alive.test.ts: functions only

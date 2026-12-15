@@ -35,17 +35,30 @@ test('a 429 from cloudflared backs off 5, 10, 20, 30, 30 min; a healthy public c
   assert.deepEqual([...r.log.matchAll(/next attempt in (\d+) min/g)].map((m) => Number(m[1])), [5, 10, 20, 30, 30, 5])
 })
 
-test('a fresh tunnel is not replaced during its 10-minute grace period, and is after it', () => {
+test('a fresh tunnel is not replaced during its 20-minute grace period, and is after it', () => {
   const r = run(`echo 'INF |  https://fresh-test-tunnel.trycloudflare.com  |'; exec sleep 60`, `
     curl() { :; }                      # public health fails
     start_tunnel; pid=$(cat "$STATE/tunnel.pid")
     for i in 1 2 3 4 5 6; do check_public; done
     [ -f "$STATE/tunnel.pid" ] && kill -0 "$pid" && echo "kept in grace"
-    tunnel_started=$((tunnel_started - 600))
-    check_public
+    tunnel_started=$((tunnel_started - 600)); check_public   # 10 min: the hostname may still be NXDOMAIN
+    [ -f "$STATE/tunnel.pid" ] && echo "kept at 10 min"
+    tunnel_started=$((tunnel_started - 600)); check_public
     [ -f "$STATE/tunnel.pid" ] || echo "replaced after grace"
     kill "$pid" 2>/dev/null; true`)
   assert.equal(r.status, 0, r.stderr)
   assert.equal(r.calls, 1)
-  assert.match(r.stdout, /kept in grace\nreplaced after grace/)
+  assert.match(r.stdout, /kept in grace\nkept at 10 min\nreplaced after grace/)
+})
+
+test('a restarted keep-alive keeps the grace of a tunnel that is already running', () => {
+  const r = run(`echo 'INF |  https://fresh-test-tunnel.trycloudflare.com  |'; exec sleep 60`, `
+    curl() { :; }
+    start_tunnel; pid=$(cat "$STATE/tunnel.pid")
+    source "$KA"                       # a new keep-alive process reads the same state
+    for i in 1 2 3 4 5; do check_public; done
+    [ -f "$STATE/tunnel.pid" ] && echo "kept after restart"
+    kill "$pid" 2>/dev/null; true`)
+  assert.equal(r.status, 0, r.stderr)
+  assert.match(r.stdout, /kept after restart/)
 })
