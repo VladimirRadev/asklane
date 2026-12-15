@@ -3,7 +3,7 @@
 #   two fnn v0.10.1 nodes (host, fans) and their peer link, the backend (port 8790), a Cloudflare quick
 #   tunnel to the backend, the Worker's ORIGIN (redeployed when the tunnel address changes), and the
 #   public health URL (4 failures in a row, tunnel older than 20 min -> new tunnel;
-#   a 429 from Cloudflare backs off 5/10/20/30 min).
+#   a failed quick-tunnel request, e.g. a 429, backs off 5/10/20/30 min).
 # Start detached:  setsid nohup scripts/keep-alive.sh >/dev/null 2>&1 &     (crontab: @reboot, see README)
 # Redeploy the Worker now (after editing web/):  scripts/keep-alive.sh deploy
 set -u
@@ -19,7 +19,8 @@ export PATH="$HOME/.local/bin:$PATH" NO_PROXY=127.0.0.1,localhost
 mkdir -p "$STATE"
 log() { echo "$(date -u +%FT%TZ) $*" >> "$STATE/keep-alive.log"; }
 rpc() { curl -s --max-time 5 --noproxy '*' -H 'content-type: application/json' -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$2\",\"params\":[${3:-{\}}]}" "http://127.0.0.1:$1"; }
-tunnel_url() { grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' "$STATE/tunnel.log" 2>/dev/null | head -1; }
+# api./login. appear in cloudflared's error lines, never as a quick tunnel's own hostname
+tunnel_url() { grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' "$STATE/tunnel.log" 2>/dev/null | grep -vE '^https://(api|login)\.' | head -1; }
 
 deploy_worker() { # $1 = tunnel url
   if (cd "$REPO" && "$WRANGLER" deploy --var "ORIGIN:$1" --var "PROXY_KEY:$(cat "$SECRETS/proxy-key")" >> "$STATE/deploy.log" 2>&1); then
@@ -50,13 +51,13 @@ start_tunnel() {
   [ "$(date +%s)" -lt "$tunnel_retry_at" ] && return # backing off after a 429
   : > "$STATE/tunnel.log"
   (setsid nohup cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8790 >> "$STATE/tunnel.log" 2>&1 < /dev/null & echo $! > "$STATE/tunnel.pid")
-  local refused='status 429|Tunnelstore request failed'
-  for _ in $(seq 30); do [ -n "$(tunnel_url)" ] && break; grep -qE "$refused" "$STATE/tunnel.log" && break; sleep 1; done
-  if grep -qE "$refused" "$STATE/tunnel.log"; then # Cloudflare's quick-tunnel rate limit: wait 5, 10, 20, then 30 min
+  local refused='quick[ -]tunnel provisioning|failed to [a-z]+ quick[ -]tunnel' # cloudflared 2026.12 wording
+  for _ in $(seq 30); do [ -n "$(tunnel_url)" ] && break; grep -qiE "$refused" "$STATE/tunnel.log" && break; sleep 1; done
+  if grep -qiE "$refused" "$STATE/tunnel.log"; then # refused (429 = rate limit) or unreachable: wait 5, 10, 20, then 30 min
     kill "$(cat "$STATE/tunnel.pid")" 2>/dev/null; rm -f "$STATE/tunnel.pid"
     tunnel_backoff=$((tunnel_backoff ? tunnel_backoff * 2 : 300)); [ $tunnel_backoff -gt 1800 ] && tunnel_backoff=1800
     tunnel_retry_at=$(($(date +%s) + tunnel_backoff))
-    log "cloudflared refused a quick tunnel (429), next attempt in $((tunnel_backoff / 60)) min"; return
+    log "quick tunnel failed ($(grep -oiE "($refused).{0,80}" "$STATE/tunnel.log" | head -1)), next attempt in $((tunnel_backoff / 60)) min"; return
   fi
   tunnel_started=$(date +%s)
   log "tunnel started: $(tunnel_url)"

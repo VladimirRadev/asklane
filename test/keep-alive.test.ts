@@ -49,6 +49,19 @@ test('a fresh tunnel is not replaced during its 20-minute grace period, and is a
   assert.equal(r.status, 0, r.stderr)
   assert.equal(r.calls, 1)
   assert.match(r.stdout, /kept in grace\nkept at 10 min\nreplaced after grace/)
+  assert.match(r.log, /public health check failed \(6 in a row\)/) // failures count during the grace...
+  assert.equal(r.log.match(/replacing the tunnel/g)?.length, 1) // ...but only the post-grace check replaces it
+})
+
+test('a failed request to the quick-tunnel API is not a tunnel URL and backs off too', () => {
+  const r = run(`echo 'ERR failed to request quick Tunnel: Post "https://api.trycloudflare.com/tunnel": context deadline exceeded'; exit 1`, `
+    start_tunnel; start_tunnel
+    echo "url=[$(tunnel_url)]"`)
+  assert.equal(r.status, 0, r.stderr)
+  assert.equal(r.calls, 1)
+  assert.match(r.stdout, /url=\[\]/)
+  assert.doesNotMatch(r.log, /tunnel started/)
+  assert.match(r.log, /next attempt in 5 min/)
 })
 
 test('a restarted keep-alive keeps the grace of a tunnel that is already running', () => {
