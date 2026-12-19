@@ -4,7 +4,7 @@
 #   tunnel to the backend, the Worker's ORIGIN (redeployed when the tunnel address changes), and the
 #   public health URL (4 failures in a row, tunnel older than 20 min -> new tunnel;
 #   a failed quick-tunnel request, e.g. a 429, backs off 5/10/20/30 min).
-# Start detached:  setsid nohup scripts/keep-alive.sh >/dev/null 2>&1 &     (crontab: @reboot, see README)
+# Start detached:  nohup scripts/keep-alive.sh >/dev/null 2>&1 &     (crontab: @reboot, see README)
 # Redeploy the Worker now (after editing web/):  scripts/keep-alive.sh deploy
 set -u
 REPO=$(cd "$(dirname "$0")/.." && pwd)
@@ -16,6 +16,7 @@ PUBLIC_URL=${PUBLIC_URL:-https://asklane.vladimirradev.workers.dev}
 HOST_P2P=${HOST_P2P:-/ip4/127.0.0.1/tcp/8228/p2p/QmeQUfRvpfN3piE2RBYH5LpvZ546SLNnP2xwTTdmQuaXvk}
 HOST_PUBKEY=${HOST_PUBKEY:-038af85f61db1445bf307f9ee1c30cc3aa3ae4a70285a8d501869e2ccd35151958}
 export PATH="$HOME/.local/bin:$PATH" NO_PROXY=127.0.0.1,localhost
+SETSID=$(command -v setsid || true) # Linux only; macOS: nohup alone
 mkdir -p "$STATE"
 log() { echo "$(date -u +%FT%TZ) $*" >> "$STATE/keep-alive.log"; }
 rpc() { curl -s --max-time 5 --noproxy '*' -H 'content-type: application/json' -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$2\",\"params\":[${3:-{\}}]}" "http://127.0.0.1:$1"; }
@@ -34,30 +35,32 @@ start_node() { # name rpc-port
   pgrep -f "fnn -c $FIBER_HOME/$1/config.yml" >/dev/null && return # starting up
   log "starting fnn $1"
   (cd "$FIBER_HOME/$1" && FIBER_SECRET_KEY_PASSWORD="$(cat "$SECRETS/key-password")" RUST_LOG=warn,fnn=info \
-    setsid nohup "$FIBER_HOME/bin/fnn" -c "$FIBER_HOME/$1/config.yml" -d "$FIBER_HOME/$1" >> "$FIBER_HOME/$1/fnn.log" 2>&1 < /dev/null &)
+    $SETSID nohup "$FIBER_HOME/bin/fnn" -c "$FIBER_HOME/$1/config.yml" -d "$FIBER_HOME/$1" >> "$FIBER_HOME/$1/fnn.log" 2>&1 < /dev/null &)
 }
 
 start_server() {
   curl -s --max-time 5 http://127.0.0.1:8790/api/stats | grep -q questions && return
   [ -f "$STATE/server.pid" ] && kill "$(cat "$STATE/server.pid")" 2>/dev/null
   log "starting backend"
-  (cd "$REPO" && PROXY_KEY="$(cat "$SECRETS/proxy-key")" DATA_FILE="$STATE/state.json" setsid nohup node server/main.ts >> "$STATE/server.log" 2>&1 < /dev/null & echo $! > "$STATE/server.pid")
+  (cd "$REPO" && PROXY_KEY="$(cat "$SECRETS/proxy-key")" DATA_FILE="$STATE/state.json" $SETSID nohup node server/main.ts >> "$STATE/server.log" 2>&1 < /dev/null & echo $! > "$STATE/server.pid")
 }
 
 # a restarted keep-alive keeps the grace of a tunnel that is already running
-tunnel_started=$(stat -c %Y "$STATE/tunnel.pid" 2>/dev/null || echo 0) tunnel_backoff=0 tunnel_retry_at=0
+tunnel_started=$(stat -c %Y "$STATE/tunnel.pid" 2>/dev/null || stat -f %m "$STATE/tunnel.pid" 2>/dev/null || echo 0) tunnel_backoff=0 tunnel_retry_at=0
 start_tunnel() {
   [ -f "$STATE/tunnel.pid" ] && kill -0 "$(cat "$STATE/tunnel.pid")" 2>/dev/null && return
   [ "$(date +%s)" -lt "$tunnel_retry_at" ] && return # backing off after a 429
   : > "$STATE/tunnel.log"
-  (setsid nohup cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8790 >> "$STATE/tunnel.log" 2>&1 < /dev/null & echo $! > "$STATE/tunnel.pid")
+  ($SETSID nohup cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8790 >> "$STATE/tunnel.log" 2>&1 < /dev/null & echo $! > "$STATE/tunnel.pid")
   local refused='quick[ -]tunnel provisioning|failed to [a-z]+ quick[ -]tunnel' # cloudflared 2026.12 wording
   for _ in $(seq 30); do [ -n "$(tunnel_url)" ] && break; grep -qiE "$refused" "$STATE/tunnel.log" && break; sleep 1; done
   if grep -qiE "$refused" "$STATE/tunnel.log"; then # refused (429 = rate limit) or unreachable: wait 5, 10, 20, then 30 min
     kill "$(cat "$STATE/tunnel.pid")" 2>/dev/null; rm -f "$STATE/tunnel.pid"
     tunnel_backoff=$((tunnel_backoff ? tunnel_backoff * 2 : 300)); [ $tunnel_backoff -gt 1800 ] && tunnel_backoff=1800
     tunnel_retry_at=$(($(date +%s) + tunnel_backoff))
-    log "quick tunnel failed ($(grep -oiE "($refused).{0,80}" "$STATE/tunnel.log" | head -1)), next attempt in $((tunnel_backoff / 60)) min"; return
+    # the reason is read first: bash 3.2 (macOS /bin/bash) mis-parses $(... "(...)" ...) inside a double-quoted string
+    local why; why=$(grep -oiE "($refused).{0,80}" "$STATE/tunnel.log" | head -1)
+    log "quick tunnel failed ($why), next attempt in $((tunnel_backoff / 60)) min"; return
   fi
   tunnel_started=$(date +%s)
   log "tunnel started: $(tunnel_url)"
@@ -81,7 +84,7 @@ check_public() {
 
 [ "${BASH_SOURCE[0]}" = "$0" ] || return 0 # sourced by test/keep-alive.test.ts: functions only
 pidf=$STATE/keep-alive.pid
-if [ -f "$pidf" ] && grep -q keep-alive "/proc/$(cat "$pidf")/cmdline" 2>/dev/null; then echo "keep-alive already running as PID $(cat "$pidf")"; exit 0; fi
+if [ -f "$pidf" ] && ps -p "$(cat "$pidf")" -o command= 2>/dev/null | grep -q keep-alive; then echo "keep-alive already running as PID $(cat "$pidf")"; exit 0; fi
 echo $$ > "$pidf"
 
 log "keep-alive started (PID $$)"
